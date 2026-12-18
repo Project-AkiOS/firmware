@@ -2880,6 +2880,8 @@ PowerOff (
     PmuSecure (PS_HOLD_CONTROL, 0, 0));
 }
 
+STATIC VOID FireWatchdogs (UINTN Cpu);
+
 STATIC
 VOID
 HandleSmc (
@@ -2938,6 +2940,18 @@ HandleSmc (
 
     case 0x84000009:
       Log (Cpu, "psci SYSTEM_RESET from %x%s", F->Elr, mRestartAsked ? " (the requested restart)" : "");
+      if (mOsRunning) {
+        //
+        // The OS's own restart (seen with the 26100 HAL: the reset left through the secure monitor comes up in the
+        // normal boot, not in the reboot mode set at ExitBootServices). The watchdogs' warm reset keeps that mode and
+        // this log, so the OS's reset is made that way: a test boot always ends in fastboot.
+        //
+        FireWatchdogs (Cpu);
+        for ( ; ;) {
+          __asm__ volatile ("wfi");
+        }
+      }
+
       break;
 
     default:
