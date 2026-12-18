@@ -476,6 +476,96 @@ ModeSense6 (
 }
 
 //
+// A block read or write of more than one command's worth (PRDT_ENTRIES * PRDT_MAX_BYTES): as several commands, each
+// with its own LBA and count. EDK2's disk driver asks for up to 65535 blocks in a READ(10), and a boot manager
+// that loads a RAM disk image reads that much at once.
+//
+STATIC
+EFI_STATUS
+TransferBlocks (
+  IN     UINT8                                       Lun,
+  IN OUT EFI_EXT_SCSI_PASS_THRU_SCSI_REQUEST_PACKET  *Packet
+  )
+{
+  EFI_EXT_SCSI_PASS_THRU_SCSI_REQUEST_PACKET  One;
+  UINT8                                       Cdb[16];
+  UINT8                                       *Asked = Packet->Cdb;
+  BOOLEAN                                     Read   = (Packet->DataDirection == EFI_EXT_SCSI_DATA_DIRECTION_READ);
+  BOOLEAN                                     Long   = (Packet->CdbLength == 16);
+  UINT8                                       *Data  = Read ? Packet->InDataBuffer : Packet->OutDataBuffer;
+  UINT32                                      Length = Read ? Packet->InTransferLength : Packet->OutTransferLength;
+  UINT64                                      Lba;
+  UINT32                                      Count;
+  UINT32                                      Block;
+  UINT32                                      Most;
+  UINT32                                      Done;
+  EFI_STATUS                                  Status;
+
+  if (Long) {
+    Lba   = SwapBytes64 (ReadUnaligned64 ((UINT64 *)(Asked + 2)));
+    Count = SwapBytes32 (ReadUnaligned32 ((UINT32 *)(Asked + 10)));
+  } else {
+    Lba   = SwapBytes32 (ReadUnaligned32 ((UINT32 *)(Asked + 2)));
+    Count = SwapBytes16 (ReadUnaligned16 ((UINT16 *)(Asked + 7)));
+  }
+
+  if ((Count == 0) || (Data == NULL) || ((Length % Count) != 0) || (Length / Count > PRDT_ENTRIES * PRDT_MAX_BYTES)) {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  Block  = Length / Count;
+  Most   = (PRDT_ENTRIES * PRDT_MAX_BYTES) / Block;
+  Done   = 0;
+  Status = EFI_SUCCESS;
+  while (Count != 0) {
+    UINT32  Now   = MIN (Count, Most);
+    UINT32  Bytes = Now * Block;
+    UINT32  Got;
+
+    CopyMem (Cdb, Asked, Packet->CdbLength);
+    if (Long) {
+      WriteUnaligned64 ((UINT64 *)(Cdb + 2), SwapBytes64 (Lba));
+      WriteUnaligned32 ((UINT32 *)(Cdb + 10), SwapBytes32 (Now));
+    } else {
+      WriteUnaligned32 ((UINT32 *)(Cdb + 2), SwapBytes32 ((UINT32)Lba));
+      WriteUnaligned16 ((UINT16 *)(Cdb + 7), SwapBytes16 ((UINT16)Now));
+    }
+
+    CopyMem (&One, Packet, sizeof (One));
+    One.Cdb = Cdb;
+    if (Read) {
+      One.InDataBuffer     = Data + Done;
+      One.InTransferLength = Bytes;
+    } else {
+      One.OutDataBuffer     = Data + Done;
+      One.OutTransferLength = Bytes;
+    }
+
+    Status                    = Transfer (Lun, &One);
+    Packet->HostAdapterStatus = One.HostAdapterStatus;
+    Packet->TargetStatus      = One.TargetStatus;
+    Packet->SenseDataLength   = One.SenseDataLength;
+    Got                       = Read ? One.InTransferLength : One.OutTransferLength;
+    if (EFI_ERROR (Status) || (One.TargetStatus != EFI_EXT_SCSI_STATUS_TARGET_GOOD) || (Got != Bytes)) {
+      Done += EFI_ERROR (Status) ? 0 : MIN (Got, Bytes);
+      break;
+    }
+
+    Done  += Bytes;
+    Lba   += Now;
+    Count -= Now;
+  }
+
+  if (Read) {
+    Packet->InTransferLength = Done;
+  } else {
+    Packet->OutTransferLength = Done;
+  }
+
+  return Status;
+}
+
+//
 // EFI_EXT_SCSI_PASS_THRU_PROTOCOL: one target (id 0), its logical units 0..UFS_LUNS-1
 //
 STATIC
@@ -503,6 +593,19 @@ UfsPassThru (
 
   if ((((UINT8 *)Packet->Cdb)[0] == EFI_SCSI_OP_MODE_SEN6) && (Packet->DataDirection == EFI_EXT_SCSI_DATA_DIRECTION_READ)) {
     return ModeSense6 ((UINT8)Lun, Packet);
+  }
+
+  {
+    UINT8   Op     = ((UINT8 *)Packet->Cdb)[0];
+    UINT32  Length = (Packet->DataDirection == EFI_EXT_SCSI_DATA_DIRECTION_READ) ? Packet->InTransferLength
+                                                                                  : Packet->OutTransferLength;
+
+    if ((Length > PRDT_ENTRIES * PRDT_MAX_BYTES) &&
+        (((Packet->CdbLength == 10) && ((Op == EFI_SCSI_OP_READ10) || (Op == EFI_SCSI_OP_WRITE10))) ||
+         ((Packet->CdbLength == 16) && ((Op == EFI_SCSI_OP_READ16) || (Op == EFI_SCSI_OP_WRITE16)))))
+    {
+      return TransferBlocks ((UINT8)Lun, Packet);
+    }
   }
 
   return Transfer ((UINT8)Lun, Packet);      // (synchronous: a non-blocking caller gets it done all the same)
