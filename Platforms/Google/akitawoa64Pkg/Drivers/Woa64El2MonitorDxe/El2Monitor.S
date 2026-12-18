@@ -75,8 +75,16 @@ ASM_FUNC(Woa64El2Setup)
   mov   x10, #0xF                   // ICC_SRE_EL2: SRE, DFB, DIB, Enable (EL1 uses the GIC system registers)
   msr   S3_4_C12_C9_5, x10
   isb
-  mov   x10, #0x33FF                // CPTR_EL2: RES1 bits only, no FP/SIMD/trace traps
+  mov   x10, #0x32FF                // CPTR_EL2: RES1 bits only (TZ clear), no FP/SIMD/SVE/trace traps
   msr   cptr_el2, x10
+  isb
+  mrs   x10, id_aa64pfr0_el1        // SVE (bits 35:32): EL1 gets the longest vectors the core has. Windows 11's
+  ubfx  x10, x10, #32, #4           // kernel uses SVE where the core reports it; trapped and skipped, it stopped
+  cbz   x10, 1f                     // (bugcheck 0x32, PHASE1_INITIALIZATION_FAILED)
+  mov   x10, #0xF
+  msr   S3_4_C1_C2_0, x10           // ZCR_EL2.LEN
+  isb
+1:
   msr   hstr_el2, xzr
   mrs   x10, pmcr_el0               // MDCR_EL2.HPMN = PMCR_EL0.N: EL1 sees every PMU counter, nothing trapped
   ubfx  x10, x10, #11, #5

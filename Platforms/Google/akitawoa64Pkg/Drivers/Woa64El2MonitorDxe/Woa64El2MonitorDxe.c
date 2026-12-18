@@ -90,8 +90,24 @@ STATIC CONST NT_KERNEL  mNtKernels[] = {
     0x11D8FC,
     { 0x91002148, 0xF8010548, 0x5100056B, 0xF8010D29, 0x35FFFF8B },
     { 0x91004128, 0xA900A528, 0x5100056B, 0xAA0803E9, 0x35FFFF8B }, 0x6B8, TRUE, 0x159 },
+  //
+  // 26100.1 (GE_RELEASE, the ADK's WinPE): only what a bugcheck needs. KiBugCheckData, PsLoadedModuleList, and
+  // KeBugCheckEx in the first breakpoint's place (who calls it, with its frames). The other breakpoints sit on the
+  // image's header, which never runs; no loop to fix; no process list (SysProc 0); no system call is taken for
+  // NtRaiseException (0xFFFF).
+  //
+  { 0x1149C62Du, 0xDBA5E0, 0xD67A80, 0x25D0F0, 0, 0, 0, 0, 0, 0,
+    0,
+    { 0, 0, 0, 0, 0 },
+    { 0, 0, 0, 0, 0 }, 0, FALSE, 0xFFFF },
 };
-STATIC CONST NT_KERNEL  *mNt = &mNtKernels[0];
+//
+// The kernel in use, as an index: a pointer here would be one of the image's relocations, and the firmware rewrites
+// those to virtual addresses when the OS calls SetVirtualAddressMap; EL2 then faults on it (Windows 11 26100: the
+// first system call, before any module was looked up; the CPU was parked and the OS saw CLOCK_WATCHDOG_TIMEOUT).
+//
+STATIC UINT32  mNtIndex;
+#define mNt  (&mNtKernels[mNtIndex])
 
 STATIC
 BOOLEAN
@@ -103,7 +119,7 @@ NtKnown (
 
   for (Index = 0; Index < sizeof (mNtKernels) / sizeof (mNtKernels[0]); Index++) {
     if (mNtKernels[Index].TimeStamp == TimeStamp) {
-      mNt = &mNtKernels[Index];
+      mNtIndex = Index;
       return TRUE;
     }
   }
@@ -1714,7 +1730,7 @@ LogUserStack (
     LogToken (Cpu, mTraceEp[T]);
   }
 
-  if ((mNt != NULL) && (Num == mNt->ScRaise)) {               // NtRaiseException (record, context, first chance)
+  if ((Num == mNt->ScRaise)) {               // NtRaiseException (record, context, first chance)
     for (N = 0; N < 4; N++) {
       V[N] = 0;
     }
@@ -1839,7 +1855,7 @@ LogUserFault (
   UINTN   N;
 
   if (Ec == 0x15) {                                           // svc: only NtRaiseException / error exits
-    if ((mNt == NULL) || !(((Esr & 0xFFFF) == mNt->ScRaise) || (((Esr & 0xFFFF) == 0x2C) && ((F->X[1] >> 31) & 1)))) {
+    if (!(((Esr & 0xFFFF) == mNt->ScRaise) || (((Esr & 0xFFFF) == 0x2C) && ((F->X[1] >> 31) & 1)))) {
       return;
     }
   } else if ((Ec == 0x20) || (Ec == 0x24)) {                  // aborts: NULL page or a kernel address only (demand
@@ -3428,7 +3444,7 @@ HandleMsr (
       }
 
       if ((((Value >> 26) & 0x3F) == 0x15) && ((READ_SYSREG (spsr_el1) & 0xF) == 0) &&
-          (mNt != NULL) && (((Value & 0xFFFF) == mNt->ScRaise) || ((Value & 0xFFFF) == 0x2C) ||
+          (((Value & 0xFFFF) == mNt->ScRaise) || ((Value & 0xFFFF) == 0x2C) ||
                             ((Value & 0xFFFF) == (UINT32)mNt->ScRaise + 1))) {
         LogUserStack (Cpu, F, Value & 0xFFFF);              // NtRaiseException, NtTerminateProcess, NtRaiseHardError
       }
