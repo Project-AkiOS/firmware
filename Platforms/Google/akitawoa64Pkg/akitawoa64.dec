@@ -22,3 +22,7 @@
 [PcdsFixedAtBuild]
   # the clock's base, in Unix seconds (Woa64RtcLib): set from WOA64_RTC_BASE in akitawoa64.dsc
   gAkitawoa64PkgTokenSpaceGuid.PcdWoa64RtcBase|1472731200|UINT64|0x00000001
+
+[PcdsFeatureFlag]
+  # the clock starts from the PMIC's real-time clock, read once at start (Woa64RtcLib): WOA64_RTC_PMIC in akitawoa64.dsc
+  gAkitawoa64PkgTokenSpaceGuid.PcdWoa64RtcPmic|FALSE|BOOLEAN|0x00000002

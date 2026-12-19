@@ -36,6 +36,9 @@
   #   WOA64_RTC_BASE: the firmware clock's date at counter 0, Unix seconds (Woa64RtcLib); 1472731200 = 2016-09-01
   #   12:00:00 UTC, inside the 14901 build's development certificate (2015-10-28 to 2017-01-28)
   DEFINE WOA64_RTC_BASE          = 1472731200
+  #   WOA64_RTC_PMIC: the clock starts from the phone's own real-time clock (the main PMIC's, read once at start);
+  #   WOA64_RTC_BASE is then only what is used when that clock cannot be read
+  DEFINE WOA64_RTC_PMIC          = TRUE
   #   WOA64_POSTMORTEM: bring-up post-mortem image: dump RAM to Data at ReadyToBoot (overwrites it), log ntoskrnl's
   #   KiBugCheckData, reset; boots no OS. FALSE for the normal image (tools: build it as a separate image)
   DEFINE WOA64_POSTMORTEM        = FALSE
@@ -78,6 +81,9 @@
 [PcdsFixedAtBuild]
   gAkitawoa64PkgTokenSpaceGuid.PcdWoa64RtcBase|$(WOA64_RTC_BASE)
 
+[PcdsFeatureFlag]
+  gAkitawoa64PkgTokenSpaceGuid.PcdWoa64RtcPmic|$(WOA64_RTC_PMIC)
+
 
 [LibraryClasses]
   #
@@ -89,7 +95,8 @@
   PlatformPeiLib|akitawoa64Pkg/Library/Woa64PlatformPeiLib/Woa64PlatformPeiLib.inf
   # debug text to pstore only, never onto the panel (keeps the logo through ExitBootServices)
   SerialPortLib|akitawoa64Pkg/Library/Woa64PstoreSerialPortLib/Woa64PstoreSerialPortLib.inf
-  # the clock: a 2016 date (WOA64_RTC_BASE) plus the arch counter, in place of SiliciumPkg's null library
+  # the clock: the PMIC's real-time clock read at start (or WOA64_RTC_BASE) plus the arch counter, in place of
+  # SiliciumPkg's null library
   RealTimeClockLib|akitawoa64Pkg/Library/Woa64RtcLib/Woa64RtcLib.inf
 
   #

@@ -48,7 +48,9 @@ gMemoryDescriptor[] = {
   // ufs@13200000: standard and vendor HCI, the PHY (+0x4000) and CPort (+0x8000); UniPro and the UFS protector (+0x20000)
   {"UFS",                0x13200000,  0x00010000, AddDev, MMAP_IO, UNCACHEABLE, MmIO,   NS_DEVICE},
   {"UFS UniPro",         0x13280000,  0x00030000, AddDev, MMAP_IO, UNCACHEABLE, MmIO,   NS_DEVICE},
+  {"ACPM mailbox",       0x15110000,  0x00001000, AddDev, MMAP_IO, UNCACHEABLE, MmIO,   NS_DEVICE},
   {"PMU",                0x15460000,  0x00010000, AddDev, MMAP_IO, UNCACHEABLE, MmIO,   NS_DEVICE},
+  {"ACPM SRAM",          0x15700000,  0x00060000, AddDev, MMAP_IO, UNCACHEABLE, MmIO,   NS_DEVICE},
   {"DECON0",             0x19470000,  0x00001000, AddDev, MMAP_IO, UNCACHEABLE, MmIO,   NS_DEVICE},
 };
 

@@ -25,7 +25,14 @@
 
 [LibraryClasses]
   ArmGenericTimerCounterLib
+  BaseLib
+  DebugLib
+  IoLib
   PcdLib
+  TimerLib
+
+[FeaturePcd]
+  gAkitawoa64PkgTokenSpaceGuid.PcdWoa64RtcPmic
 
 [FixedPcd]
   gAkitawoa64PkgTokenSpaceGuid.PcdWoa64RtcBase
