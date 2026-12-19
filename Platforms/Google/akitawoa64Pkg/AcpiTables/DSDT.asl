@@ -47,6 +47,7 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "AKIOS ", "AKITAWOA", 0x00000002)
             Name (_HID, "INT3445")              // Windows' generic DWC3 device-mode ID: ufxsynopsys.sys (USB function)
             Name (_CID, "AKWP0002")
             Name (_UID, 0)
+            Name (_STA, 0)                      // off: the firmware keeps the port (its serial link under the OS)
             Name (_CCA, 0)
             Name (_CRS, ResourceTemplate ()
             {

@@ -33,6 +33,9 @@
   #   WOA64_USB_LOG: the firmware log over USB (a CDC-ACM serial port; phase A: until ExitBootServices)
   #
   DEFINE WOA64_USB_LOG           = TRUE
+  #   WOA64_USB_OS: that port stays up under the OS and carries the OS's bytes too (needs WOA64_EL2MON, and the
+  #   DSDT's USB0 device off, so that the OS leaves the controller alone)
+  DEFINE WOA64_USB_OS            = TRUE
   #   WOA64_RTC_BASE: the firmware clock's date at counter 0, Unix seconds (Woa64RtcLib); 1472731200 = 2016-09-01
   #   12:00:00 UTC, inside the 14901 build's development certificate (2015-10-28 to 2017-01-28)
   DEFINE WOA64_RTC_BASE          = 1472731200
@@ -83,6 +86,7 @@
 
 [PcdsFeatureFlag]
   gAkitawoa64PkgTokenSpaceGuid.PcdWoa64RtcPmic|$(WOA64_RTC_PMIC)
+  gAkitawoa64PkgTokenSpaceGuid.PcdWoa64UsbUnderOs|$(WOA64_USB_OS)
 
 
 [LibraryClasses]

@@ -16,8 +16,24 @@
   Memory the controller reads and writes (event buffer, TRBs, buffers) is one allocation made uncached through the CPU
   protocol, its cached lines cleaned and invalidated first.
 
-  Phase A of the woa64 USB log transport: the controller is stopped at ExitBootServices (run/stop cleared) so that it
-  does no DMA into memory the OS owns; the log stops there. Built only with WOA64_USB_LOG (akitawoa64.dsc).
+  Without WOA64_USB_OS the controller is stopped at ExitBootServices (run/stop cleared) and the log stops there.
+
+  With WOA64_USB_OS the port stays up under the OS and carries data both ways. The driver is a runtime driver, its
+  controller memory reserved, so both outlive ExitBootServices; from then on nothing of the firmware runs by itself,
+  and the EL2 monitor calls Woa64UsbSerialOsCall (found through a protocol whose interface is that function): from its
+  idle path to service the controller, and for the OS's serial driver's requests (HVC) to send and receive bytes.
+  What the computer gets: the firmware's log (pmsg zone) and the monitor's (console zone) as plain text, and the OS's
+  bytes in frames (0x01, a length of 1-250, the bytes), so one program on the computer can tell them apart. What the
+  computer sends goes to the OS as it is, but for one sequence, 0x1D "RST" 0x1D: the computer asks for a restart,
+  which the monitor then does as it does its planned one (op 3 tells it), whatever state the OS is in. The OS must
+  leave the controller alone (the DSDT's USB0 device is off).
+
+  Under the OS this code runs at EL2 at its physical address, through the monitor's map, in which the controller's
+  memory is cached: every buffer is cleaned before the controller is told of it and invalidated before it is read.
+  The OS relocates the image for its own map at SetVirtualAddressMap, so nothing here keeps a link-time pointer
+  (tables of text are arrays, not pointers), and the code is built without FP/SIMD registers.
+
+  Built only with WOA64_USB_LOG (akitawoa64.dsc).
 
   Copyright (c) 2026, AkIOS contributors.
   SPDX-License-Identifier: BSD-2-Clause-Patent
@@ -31,6 +47,7 @@
 #include <Library/DxeServicesTableLib.h>
 #include <Library/IoLib.h>
 #include <Library/MemoryAllocationLib.h>
+#include <Library/PcdLib.h>
 #include <Library/UefiBootServicesTableLib.h>
 #include <Protocol/Cpu.h>
 
@@ -141,12 +158,34 @@ typedef struct {
   UINT32    Bpl, Bph, Size, Ctrl;
 } TRB;
 
+// the protocol the EL2 monitor finds Woa64UsbSerialOsCall by (its interface is the function)
+STATIC EFI_GUID  mOsCallGuid = { 0x3b6c1a52, 0x9e07, 0x4d8f, { 0xb1, 0x44, 0x7a, 0x20, 0xc9, 0x5e, 0x61, 0xd3 } };
+
+UINT64 EFIAPI Woa64UsbSerialOsCall (IN UINT64 Op, IN OUT UINT64 *X);
+
 STATIC UINT8     *mMem;                  // uncached, identity-mapped: CPU address = bus address
 STATIC UINT32    mEvtPos;
 STATIC UINT32    mResource[16];
 STATIC EFI_EVENT mPollEvent, mExitEvent;
 STATIC BOOLEAN   mRunning, mAcmOn, mInBusy, mInZlp, mOutRunning;
-STATIC UINT32    mLogCursor;             // next pstore Data offset to send
+STATIC UINT32    mLogCursor;             // next pmsg zone Data offset to send
+STATIC UINT32    mConCursor;             // ... and of the console zone (the EL2 monitor's log)
+STATIC BOOLEAN   mOs;                    // after ExitBootServices: called by the monitor, no firmware services
+STATIC volatile UINT8  mLock;            // one caller at a time (any CPU, EL1 timer or EL2)
+
+// the OS's bytes: to the computer and from it
+#define TX_RING                 8192
+#define RX_RING                 4096
+#define FRAME_MARK              0x01
+#define FRAME_MAX               250
+STATIC UINT8     mTxRing[TX_RING], mRxRing[RX_RING];
+STATIC UINT32    mTxR, mTxW, mRxR, mRxW;
+STATIC CONST UINT8  mResetSeq[5] = { 0x1d, 'R', 'S', 'T', 0x1d };
+STATIC UINT32    mResetAt;               // how much of the sequence has been seen
+STATIC BOOLEAN   mResetAsked;
+
+#define CON_ZONE_BASE           0xFD3FF000ULL
+#define CON_ZONE_DATA           ((UINT32)(0x200000 - sizeof (PSTORE_ZONE)))
 STATIC UINT32    mSetups;
 
 enum { EP0_SETUP, EP0_DATA, EP0_WAIT_STATUS, EP0_STATUS } STATIC mEp0State;
@@ -179,10 +218,50 @@ STATIC CONST UINT8  mCfgDesc[75] = {
   7, 5, 0x81, 2, BULK_MPS & 0xff, BULK_MPS >> 8, 0,
   7, 5, 0x01, 2, BULK_MPS & 0xff, BULK_MPS >> 8, 0,
 };
-STATIC CONST CHAR8  *mStrings[] = { NULL, "AkIOS", "AkiWP woa64 firmware log", "akita", "AkiWP Firmware Log" };
+STATIC CONST CHAR8  mStrings[5][28] = { "", "AkIOS", "AkiWP woa64 firmware log", "akita", "AkiWP Firmware Log" };
 
-STATIC inline UINT32 Rd (UINT32 Off)            { return MmioRead32 (DWC3_BASE + Off); }
-STATIC inline VOID   Wr (UINT32 Off, UINT32 V)  { MmioWrite32 (DWC3_BASE + Off, V); }
+STATIC inline UINT32 Rd (UINT32 Off)            { return *(volatile UINT32 *)(UINTN)(DWC3_BASE + Off); }
+STATIC inline VOID   Wr (UINT32 Off, UINT32 V)  { *(volatile UINT32 *)(UINTN)(DWC3_BASE + Off) = V; }
+
+// bytes moved one by one: no library routine (they may use SIMD registers, the OS's under it)
+STATIC
+VOID
+Copy (
+  OUT UINT8        *To,
+  IN  CONST UINT8  *From,
+  IN  UINT32       Len
+  )
+{
+  volatile UINT8  *D = To;
+
+  while (Len-- != 0) {
+    *D++ = *From++;
+  }
+}
+
+// the controller's memory and the cache: cleaned before the controller reads it, invalidated before we read what it
+// wrote (nothing where the memory is mapped uncached)
+STATIC
+VOID
+Sync (
+  IN UINT32   Off,
+  IN UINT32   Len,
+  IN BOOLEAN  Invalidate
+  )
+{
+  UINT64  A   = ((UINT64)(UINTN)mMem + Off) & ~63ULL;
+  UINT64  End = (UINT64)(UINTN)mMem + Off + Len;
+
+  for ( ; A < End; A += 64) {
+    if (Invalidate) {
+      __asm__ volatile ("dc ivac, %0" : : "r" (A));
+    } else {
+      __asm__ volatile ("dc cvac, %0" : : "r" (A));
+    }
+  }
+
+  __asm__ volatile ("dsb sy" ::: "memory");
+}
 
 STATIC
 VOID
@@ -240,10 +319,12 @@ StartTransfer (
   UINT64  TrbPa = MemPa (TRB_OFF + (UINT32)Ep * 64);
   UINT32  C;
 
+  Sync ((UINT32)(BufPa - (UINT64)(UINTN)mMem), (Len != 0) ? Len : 1, FALSE);
   T->Bpl  = (UINT32)BufPa;
   T->Bph  = (UINT32)(BufPa >> 32);
   T->Size = Len;
   T->Ctrl = Type | TRB_LST | TRB_IOC | TRB_ISP_IMI | TRB_HWO;
+  Sync (TRB_OFF + (UINT32)Ep * 64, sizeof (TRB), FALSE);
   C = EpCmd (Ep, CMD_STARTTRANSFER, (UINT32)(TrbPa >> 32), (UINT32)TrbPa, 0);
   mResource[Ep] = CMD_RESOURCE (C);
   if ((C == MAX_UINT32) || CMD_STATUS (C)) {
@@ -283,44 +364,74 @@ ConfigEp (
 }
 
 //
-// the log: bytes of the pstore ring not sent yet
+// the logs: bytes of a pstore zone's ring not sent yet. A cursor that the ring has run over, or a zone started anew,
+// goes to the oldest byte held.
 //
 STATIC
 UINT32
-LogPending (
-  VOID
+ZoneTake (
+  IN     UINT64  Base,
+  IN     UINT32  DataSize,
+  IN OUT UINT32  *Cursor,
+  OUT    UINT8   *Buf,
+  IN     UINT32  Max
   )
 {
-  volatile PSTORE_ZONE  *Zone = (volatile PSTORE_ZONE *)(UINTN)PSTORE_PMSG_BASE;
+  volatile PSTORE_ZONE  *Zone = (volatile PSTORE_ZONE *)(UINTN)Base;
+  UINT32                Start = Zone->Start, Held = Zone->Size, N, Index;
 
-  if ((Zone->Signature != PSTORE_SIGNATURE) || (Zone->Start >= PSTORE_DATA_SIZE)) {
+  if ((Zone->Signature != PSTORE_SIGNATURE) || (Start >= DataSize) || (Held > DataSize) || (*Cursor >= DataSize)) {
+    *Cursor = 0;
     return 0;
   }
 
-  return (Zone->Start + PSTORE_DATA_SIZE - mLogCursor) % PSTORE_DATA_SIZE;
-}
+  N = (Start + DataSize - *Cursor) % DataSize;
+  if (N > Held) {
+    *Cursor = (Start + DataSize - Held) % DataSize;
+    N       = Held;
+  }
 
-STATIC
-UINT32
-LogTake (
-  OUT UINT8   *Buf,
-  IN  UINT32  Max
-  )
-{
-  volatile PSTORE_ZONE  *Zone = (volatile PSTORE_ZONE *)(UINTN)PSTORE_PMSG_BASE;
-  UINT32                N, Index;
-
-  N = LogPending ();
   if (N > Max) {
     N = Max;
   }
 
   for (Index = 0; Index < N; Index++) {
-    Buf[Index] = Zone->Data[mLogCursor];
-    mLogCursor = (mLogCursor + 1) % PSTORE_DATA_SIZE;
+    Buf[Index] = Zone->Data[*Cursor];
+    *Cursor    = (*Cursor + 1) % DataSize;
   }
 
   return N;
+}
+
+// what goes to the computer next: the OS's bytes in frames, then log text
+STATIC
+UINT32
+InFill (
+  OUT UINT8  *Buf
+  )
+{
+  UINT32  Len = 0, N;
+
+  while ((mTxR != mTxW) && (Len + 2 + FRAME_MAX <= ACM_IN_LEN / 2)) {
+    N = (mTxW + TX_RING - mTxR) % TX_RING;
+    if (N > FRAME_MAX) {
+      N = FRAME_MAX;
+    }
+
+    Buf[Len++] = FRAME_MARK;
+    Buf[Len++] = (UINT8)N;
+    while (N-- != 0) {
+      Buf[Len++] = mTxRing[mTxR];
+      mTxR       = (mTxR + 1) % TX_RING;
+    }
+  }
+
+  Len += ZoneTake (PSTORE_PMSG_BASE, PSTORE_DATA_SIZE, &mLogCursor, Buf + Len, ACM_IN_LEN - Len);
+  if (mOs) {
+    Len += ZoneTake (CON_ZONE_BASE, CON_ZONE_DATA, &mConCursor, Buf + Len, ACM_IN_LEN - Len);
+  }
+
+  return Len;
 }
 
 STATIC
@@ -339,7 +450,7 @@ AcmService (
     mOutRunning = StartTransfer (ACM_OUT, MemPa (OUT_BUF_OFF), ACM_OUT_LEN, TRB_NORMAL);
   }
 
-  if (!mInBusy && ((Len = LogTake (mMem + IN_BUF_OFF, ACM_IN_LEN)) != 0)) {
+  if (!mInBusy && ((Len = InFill (mMem + IN_BUF_OFF)) != 0)) {
     mInZlp  = (Len % BULK_MPS) == 0;
     mInBusy = StartTransfer (ACM_IN, MemPa (IN_BUF_OFF), Len, TRB_NORMAL);
   }
@@ -372,7 +483,9 @@ AcmEnable (
   mInZlp      = FALSE;
   mOutRunning = FALSE;
   AcmService ();
-  DEBUG ((DEBUG_WARN, "Woa64UsbSerial: configured by the host: the log streams on the serial port\n"));
+  if (!mOs) {
+    DEBUG ((DEBUG_WARN, "Woa64UsbSerial: configured by the host: the log streams on the serial port\n"));
+  }
 }
 
 STATIC
@@ -416,7 +529,7 @@ StringDesc (
     return 0;
   }
 
-  for (S = mStrings[Index]; *S && N < 254; S++) {
+  for (S = &mStrings[Index][0]; *S && N < 254; S++) {
     Out[N++] = (UINT8)*S;
     Out[N++] = 0;
   }
@@ -438,22 +551,23 @@ Ep0Request (
   UINT32       N    = 0;
   BOOLEAN      In   = (Type & 0x80) != 0, Ok = TRUE;
 
+  Sync (SETUP_OFF, 8, TRUE);
   mSetups++;
   mLineCodingOut = FALSE;
   if ((Type == 0x21) && (Req == 0x20) && (Length == 7)) {
     mLineCodingOut = TRUE;                                      // SET_LINE_CODING: its 7 bytes kept
   } else if ((Type == 0xa1) && (Req == 0x21)) {
-    CopyMem (Buf, mLineCoding, N = sizeof (mLineCoding));       // GET_LINE_CODING
+    Copy (Buf, mLineCoding, N = sizeof (mLineCoding));       // GET_LINE_CODING
   } else if ((Type == 0x21) && ((Req == 0x22) || (Req == 0x23))) {
     ;                                                           // SET_CONTROL_LINE_STATE, SEND_BREAK: taken
   } else if ((Type & 0x60) != 0) {
     Ok = FALSE;
   } else if ((Req == 6) && In) {                                // GET_DESCRIPTOR
     switch (Value >> 8) {
-      case 1: CopyMem (Buf, mDevDesc, N = sizeof (mDevDesc)); break;
-      case 2: if ((Value & 0xff) == 0) { CopyMem (Buf, mCfgDesc, N = sizeof (mCfgDesc)); } else { Ok = FALSE; } break;
+      case 1: Copy (Buf, mDevDesc, N = sizeof (mDevDesc)); break;
+      case 2: if ((Value & 0xff) == 0) { Copy (Buf, mCfgDesc, N = sizeof (mCfgDesc)); } else { Ok = FALSE; } break;
       case 3: N = StringDesc (Value & 0xff, Buf); Ok = N != 0; break;
-      case 6: CopyMem (Buf, mQualifier, N = sizeof (mQualifier)); break;
+      case 6: Copy (Buf, mQualifier, N = sizeof (mQualifier)); break;
       default: Ok = FALSE;
     }
   } else if ((Req == 5) && !In) {                               // SET_ADDRESS
@@ -519,7 +633,8 @@ Ep0Event (
         break;
       case EP0_DATA:
         if (mLineCodingOut) {
-          CopyMem (mLineCoding, mMem + EP0_BUF_OFF, sizeof (mLineCoding));
+          Sync (EP0_BUF_OFF, 64, TRUE);
+          Copy (mLineCoding, mMem + EP0_BUF_OFF, sizeof (mLineCoding));
           mLineCodingOut = FALSE;
         }
 
@@ -548,7 +663,35 @@ BulkEvent (
     return;
   }
 
-  if (Ep == ACM_OUT) {                                          // the host typed: dropped (for now)
+  if (Ep == ACM_OUT) {                                          // the computer sent: for the OS
+    UINT32  Got, Index;
+
+    Sync (TRB_OFF + ACM_OUT * 64, sizeof (TRB), TRUE);
+    Got = ACM_OUT_LEN - (TrbOf (ACM_OUT)->Size & 0xffffff);
+    if (Got > ACM_OUT_LEN) {
+      Got = 0;
+    }
+
+    Sync (OUT_BUF_OFF, ACM_OUT_LEN, TRUE);
+    for (Index = 0; Index < Got; Index++) {
+      if (mMem[OUT_BUF_OFF + Index] == mResetSeq[mResetAt]) {   // the restart sequence is not the OS's
+        if (++mResetAt == sizeof (mResetSeq)) {
+          mResetAt    = 0;
+          mResetAsked = TRUE;
+        }
+
+        continue;
+      }
+
+      mResetAt = 0;
+      if ((mRxW + 1) % RX_RING == mRxR) {
+        break;                                                  // nobody takes them: the rest is dropped
+      }
+
+      mRxRing[mRxW] = mMem[OUT_BUF_OFF + Index];
+      mRxW          = (mRxW + 1) % RX_RING;
+    }
+
     mOutRunning = FALSE;
   } else if (Ep == ACM_IN) {
     if (mInZlp) {                                               // a multiple of the packet size ends with an empty one
@@ -588,10 +731,8 @@ DeviceEvent (
 
 STATIC
 VOID
-EFIAPI
-Poll (
-  IN EFI_EVENT  Event,
-  IN VOID       *Context
+PollCore (
+  VOID
   )
 {
   UINT32  Count, E;
@@ -603,6 +744,7 @@ Poll (
 
   Count = Rd (GEVNTCOUNT) & 0xffff;
   while (Count >= 4) {
+    Sync (EVT_OFF + mEvtPos, 4, TRUE);
     E       = *(volatile UINT32 *)(mMem + EVT_OFF + mEvtPos);
     mEvtPos = (mEvtPos + 4) % EVT_SIZE;
     Count  -= 4;
@@ -625,6 +767,92 @@ Poll (
 }
 
 STATIC
+BOOLEAN
+Lock (
+  IN UINTN  Tries
+  )
+{
+  while (__atomic_test_and_set (&mLock, __ATOMIC_ACQUIRE)) {
+    if (Tries-- == 0) {
+      return FALSE;
+    }
+  }
+
+  return TRUE;
+}
+
+STATIC
+VOID
+Unlock (
+  VOID
+  )
+{
+  __atomic_clear (&mLock, __ATOMIC_RELEASE);
+}
+
+STATIC
+VOID
+EFIAPI
+Poll (
+  IN EFI_EVENT  Event,
+  IN VOID       *Context
+  )
+{
+  if (Lock (0)) {
+    PollCore ();
+    Unlock ();
+  }
+}
+
+/**
+  The EL2 monitor's way in, under the OS (and the protocol's interface).
+
+  Op 0: service the controller (skipped if another CPU is at it).
+  Op 1: bytes from the OS for the computer: X[1] their number (up to 48), X[2..7] the bytes, low byte first; returns
+        how many were taken (fewer when the computer does not read).
+  Op 2: bytes from the computer for the OS: up to 48 into X[1..6], low byte first; returns their number.
+  Op 3: 1, once, when the computer has asked for a restart.
+**/
+UINT64
+EFIAPI
+Woa64UsbSerialOsCall (
+  IN     UINT64  Op,
+  IN OUT UINT64  *X
+  )
+{
+  UINT64  Done = 0, Want;
+
+  if (!mRunning || !Lock (((Op == 0) || (Op == 3)) ? 0 : 200000)) {
+    return 0;
+  }
+
+  if ((Op == 3) && mResetAsked) {
+    mResetAsked = FALSE;
+    Done        = 1;
+  }
+
+  if ((Op == 1) && (X != NULL)) {
+    Want = (X[1] > 48) ? 48 : X[1];
+    while ((Done < Want) && ((mTxW + 1) % TX_RING != mTxR)) {
+      mTxRing[mTxW] = (UINT8)(X[2 + Done / 8] >> (8 * (Done % 8)));
+      mTxW          = (mTxW + 1) % TX_RING;
+      Done++;
+    }
+  } else if ((Op == 2) && (X != NULL)) {
+    X[1] = X[2] = X[3] = X[4] = X[5] = X[6] = 0;
+    while ((Done < 48) && (mRxR != mRxW)) {
+      X[1 + Done / 8] |= (UINT64)mRxRing[mRxR] << (8 * (Done % 8));
+      mRxR             = (mRxR + 1) % RX_RING;
+      Done++;
+    }
+  }
+
+  PollCore ();
+  Unlock ();
+  return Done;
+}
+
+STATIC
 VOID
 EFIAPI
 OnExitBootServices (
@@ -634,7 +862,13 @@ OnExitBootServices (
 {
   UINTN  Index;
 
-  // no DEBUG: ExitBootServices is under way. The controller off the bus and halted: no DMA into the OS's memory.
+  // no DEBUG: ExitBootServices is under way
+  if (FeaturePcdGet (PcdWoa64UsbUnderOs)) {
+    mOs = TRUE;                 // the port stays up: the EL2 monitor calls Woa64UsbSerialOsCall from here on
+    return;
+  }
+
+  // the controller off the bus and halted: no DMA into the OS's memory
   mRunning = FALSE;
   Wr (DCTL, Rd (DCTL) & ~DCTL_RUN_STOP);
   for (Index = 0; Index < 100000 && !(Rd (DSTS) & DSTS_DEVCTRLHLT); Index++) {
@@ -779,7 +1013,7 @@ Woa64UsbSerialDxeEntry (
   }
 
   // the controller's memory, uncached (below 4 GiB, as the rest of the firmware's)
-  mMem = AllocateAlignedPages (EFI_SIZE_TO_PAGES (MEM_SIZE), SIZE_64KB);
+  mMem = AllocateAlignedReservedPages (EFI_SIZE_TO_PAGES (MEM_SIZE), SIZE_64KB);    // the OS never uses it
   Status = gBS->LocateProtocol (&gEfiCpuArchProtocolGuid, NULL, (VOID **)&Cpu);
   if ((mMem == NULL) || EFI_ERROR (Status)) {
     DEBUG ((DEBUG_WARN, "Woa64UsbSerial: no memory for the controller: no USB log\n"));
@@ -807,6 +1041,12 @@ Woa64UsbSerialDxeEntry (
   gBS->SetTimer (mPollEvent, TimerPeriodic, POLL_100NS);
   gBS->CreateEventEx (EVT_NOTIFY_SIGNAL, TPL_NOTIFY, OnExitBootServices, NULL, &gEfiEventExitBootServicesGuid,
                       &mExitEvent);
+  if (FeaturePcdGet (PcdWoa64UsbUnderOs)) {
+    EFI_HANDLE  Handle = NULL;
+
+    gBS->InstallProtocolInterface (&Handle, &mOsCallGuid, EFI_NATIVE_INTERFACE, (VOID *)(UINTN)Woa64UsbSerialOsCall);
+  }
+
   DEBUG ((DEBUG_WARN, "Woa64UsbSerial: running as 1209:0001 \"AkiWP woa64 firmware log\" (CDC-ACM), memory at 0x%p\n",
           mMem));
   return EFI_SUCCESS;

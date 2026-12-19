@@ -10,7 +10,7 @@
   INF_VERSION    = 0x00010019
   BASE_NAME      = Woa64UsbSerialDxe
   FILE_GUID      = 6F3A2C19-B84E-4D07-9A15-C2E7584D31A6
-  MODULE_TYPE    = DXE_DRIVER
+  MODULE_TYPE    = DXE_RUNTIME_DRIVER
   VERSION_STRING = 0.1
   ENTRY_POINT    = Woa64UsbSerialDxeEntry
 
@@ -20,6 +20,7 @@
 [Packages]
   MdePkg/MdePkg.dec
   ZumaPkg/ZumaPkg.dec
+  akitawoa64Pkg/akitawoa64.dec
 
 [LibraryClasses]
   ArmSmcLib
@@ -29,8 +30,12 @@
   DxeServicesTableLib
   IoLib
   MemoryAllocationLib
+  PcdLib
   UefiBootServicesTableLib
   UefiDriverEntryPoint
+
+[FeaturePcd]
+  gAkitawoa64PkgTokenSpaceGuid.PcdWoa64UsbUnderOs
 
 [Protocols]
   gEfiCpuArchProtocolGuid         ## CONSUMES
@@ -40,3 +45,7 @@
 
 [Depex]
   gEfiCpuArchProtocolGuid AND gEfiTimerArchProtocolGuid
+
+[BuildOptions]
+  # under the OS this runs at EL2: it must not touch the OS's FP/SIMD registers
+  *_*_AARCH64_CC_FLAGS = -mgeneral-regs-only

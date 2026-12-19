@@ -146,6 +146,7 @@ NtKnown (
 #define HVC_RESTART_POLL  0x415B               // Woa64Wdt.sys, every kick: x0 = 1 back when Windows should restart itself
 #define RESTART_GRACE_S   60                   // .. and the watchdogs fire if it has not reset this much later
 #define TRACE_HVC_BUDGET  1000
+#define HVC_SERIAL        0x415C               // the OS's serial driver: x0 = 1 send / 2 receive (Woa64UsbSerialDxe's OsCall)
 #define UFS_BLOCK         0x13200000ULL        // the 2 MiB block holding the UFS host (DSDT UFS0)
 #define UFS_LOG_BUDGET    0                    // UFS register accesses logged (16000 while the storage path was
                                                // brought up); 0: only counted, for the summary
@@ -281,6 +282,15 @@ STATIC UINT64           mLastSummary;
 STATIC UINT64           mImageBase;            // for cleaning the image to the point of coherency
 STATIC UINT64           mImageSize;
 STATIC EFI_EXIT_BOOT_SERVICES  mOrigExitBootServices;
+
+//
+// The USB serial port under the OS: Woa64UsbSerialDxe's way in, found at ExitBootServices and kept as a number (its
+// physical address). Called from the idle path (op 0: service the controller) and for the OS's serial driver.
+//
+typedef UINT64 (EFIAPI *USB_OS_CALL)(UINT64 Op, UINT64 *X);
+STATIC EFI_GUID  mUsbOsCallGuid = { 0x3b6c1a52, 0x9e07, 0x4d8f, { 0xb1, 0x44, 0x7a, 0x20, 0xc9, 0x5e, 0x61, 0xd3 } };
+STATIC UINT64    mUsbOsCall;
+STATIC volatile BOOLEAN  mUsbRestart;     // the computer asked for a restart over the port: the planned reset, now
 STATIC EFI_EVENT               mReadyToBootEvent;
 STATIC volatile BOOLEAN        mOsRunning;            // after ExitBootServices: WFI samples are logged from then on
 
@@ -3089,11 +3099,13 @@ PlannedReset (
     return;
   }
 
-  if ((PLANNED_RESET_S != 0) && mOsRunning && !mPlannedReset && (READ_SYSREG (cntpct_el0) - mOsStart >= PLANNED_RESET_S * CNT_FREQ) &&
+  if (mOsRunning && !mPlannedReset &&
+      (mUsbRestart || ((PLANNED_RESET_S != 0) && (READ_SYSREG (cntpct_el0) - mOsStart >= PLANNED_RESET_S * CNT_FREQ))) &&
       !__atomic_test_and_set (&mPlannedResetTaken, __ATOMIC_SEQ_CST))
   {
     mPlannedReset = TRUE;
-    Log (Cpu, "planned reset after %d s of OS time (still alive, wfi #%d, watchdogs %s)", (UINT64)PLANNED_RESET_S,
+    Log (Cpu, "planned reset after %d s of OS time (still alive, wfi #%d, watchdogs %s)",
+         (READ_SYSREG (cntpct_el0) - mOsStart) / CNT_FREQ,
          Me->Wfi, mWdtWindows ? "fed by Windows" : "fed by the monitor");
     LogProcesses (Cpu, "planned reset");
     LogSvc (Cpu);
@@ -3247,6 +3259,13 @@ HandleWfi (
 
   PlannedReset (Cpu);
   UfsLostCompletionCheck (Cpu, Now);
+  if (mOsRunning && (mUsbOsCall != 0)) {
+    ((USB_OS_CALL)(UINTN)mUsbOsCall)(0, NULL);
+    if (!mUsbRestart && (((USB_OS_CALL)(UINTN)mUsbOsCall)(3, NULL) != 0)) {
+      mUsbRestart = TRUE;
+      Log (Cpu, "the computer asked for a restart over the serial port");
+    }
+  }
 
   // the WFI itself: until an IRQ or FIQ is pending (ISR_EL1 at EL2 shows the physical lines) or 1 ms passed. The core
   // waits in WFE between looks (woken by the counter's event stream every ~5 us, CNTHCTL_EL2 in El2Monitor.S): a
@@ -4685,6 +4704,8 @@ Woa64El2Sync (
           mRestartTaken = TRUE;
           Log (Cpu, "Woa64Wdt.sys took the restart request (from %x)", F->Elr - 4);
         }
+      } else if ((Esr & 0xFFFF) == HVC_SERIAL) {
+        F->X[0] = (mUsbOsCall != 0) ? ((USB_OS_CALL)(UINTN)mUsbOsCall)(F->X[0], &F->X[0]) : 0;
       } else if ((Esr & 0xFFFF) == HVC_TRACE) {
         STATIC UINT32  mTraceHvcs;
         CHAR8          Tag[5];
@@ -5464,6 +5485,11 @@ El2ExitBootServices (
   EFI_STATUS  Status;
   UINT64      Caller = (UINT64)(UINTN)RETURN_ADDRESS (0);
   STATIC UINT32  mEbsCalls;
+  VOID           *UsbCall;
+
+  if ((mUsbOsCall == 0) && !EFI_ERROR (gBS->LocateProtocol (&mUsbOsCallGuid, NULL, &UsbCall))) {
+    mUsbOsCall = (UINT64)(UINTN)UsbCall;
+  }
 
   if (++mEbsCalls <= 4) {
     Log (ThisCpu (), "ExitBootServices called from %x: fb lit %d (gop calls %d, blts %d)", Caller, FbLit (),

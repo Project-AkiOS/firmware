@@ -26,3 +26,5 @@
 [PcdsFeatureFlag]
   # the clock starts from the PMIC's real-time clock, read once at start (Woa64RtcLib): WOA64_RTC_PMIC in akitawoa64.dsc
   gAkitawoa64PkgTokenSpaceGuid.PcdWoa64RtcPmic|FALSE|BOOLEAN|0x00000002
+  # the USB serial port stays up under the OS, two ways (Woa64UsbSerialDxe): WOA64_USB_OS in akitawoa64.dsc
+  gAkitawoa64PkgTokenSpaceGuid.PcdWoa64UsbUnderOs|FALSE|BOOLEAN|0x00000003
