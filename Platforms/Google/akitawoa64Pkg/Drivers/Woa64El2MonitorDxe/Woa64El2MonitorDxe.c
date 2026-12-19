@@ -243,6 +243,7 @@ STATIC UINT32           mModuleCount;
 STATIC volatile UINT32  mModLock;
 STATIC UINT64           mBugCheckPa;           // KiBugCheckData's physical address, once ntoskrnl is found
 STATIC UINT32           mBugCheckLogged;
+STATIC UINT32           mNtTries;              // idle addresses looked up to find ntoskrnl
 STATIC UINT64           mBugCheckTime;                    // cntpct when the bugcheck was seen (0: none)
 STATIC UINT32           mBugCheckLater;                   // after-bugcheck display samples done (+5 s, +30 s)
 STATIC UINT64           mNtBase;
@@ -911,8 +912,8 @@ ModuleOf (
     }
 
     if (Va >= P + Size) {
-      break;                                                // the image below is not this address's
-    }
+      continue;                                             // not this address's: an image held inside a larger
+    }                                                       // one (Windows 11's kernel has such), or the one below
 
     Out->Base      = P;
     Out->Size      = Size;
@@ -3259,6 +3260,24 @@ HandleWfi (
 
   PlannedReset (Cpu);
   UfsLostCompletionCheck (Cpu, Now);
+
+  //
+  // The kernel is found from where it idles (nothing else looks modules up unless a trace asks): KiBugCheckData and
+  // the KeBugCheckEx breakpoint are then in place before anything goes wrong. A few tries: the first idle
+  // addresses may be the loader's.
+  //
+  if (mOsRunning && (mBugCheckPa == 0) && (mNtTries < 64) && ((F->Elr >> 48) == 0xFFFF)) {
+    GUEST_MODULE  Module;
+
+    Module.Base = 0;
+    Module.TimeStamp = 0;
+    if ((!ModuleOf (Cpu, F->Elr, &Module) || (mBugCheckPa == 0)) && (mNtTries < 4)) {
+      Log (Cpu, "kernel not found from idle address %x (image %x, timestamp %x)", F->Elr, Module.Base,
+           (UINT64)Module.TimeStamp);
+    }
+
+    mNtTries++;
+  }
   if (mOsRunning && (mUsbOsCall != 0)) {
     ((USB_OS_CALL)(UINTN)mUsbOsCall)(0, NULL);
     if (!mUsbRestart && (((USB_OS_CALL)(UINTN)mUsbOsCall)(3, NULL) != 0)) {
@@ -4780,12 +4799,28 @@ Woa64El2Sync (
 
         if (mLcfgLogged < 2) {
           mLcfgLogged++;
-          Log (Cpu, "KeBugCheckEx (%x, %x, %x, %x, %x) called from %x (nt+%x), sp %x fp %x", F->X[0], F->X[1], F->X[2],
-               F->X[3], F->X[4], F->X[30], F->X[30] - mNtBase, Sp, Fp);
-          for (I = 0; (I < 12) && (Fp != 0) && ((Fp & 7) == 0); I++) {   // frame records: [fp] = caller fp, [fp+8] = lr
+          GUEST_MODULE  Module;
+
+          Log (Cpu, "KeBugCheckEx (%x, %x, %x, %x, %x) called from %x, sp %x fp %x", F->X[0], F->X[1], F->X[2],
+               F->X[3], F->X[4], F->X[30], Sp, Fp);
+          //
+          // each address with the image it is in (size and timestamp name the driver): image+offset
+          //
+          Module.Base = 0;
+          Module.Size = 0;
+          Module.TimeStamp = 0;
+          ModuleOf (Cpu, F->X[30], &Module);
+          Log (Cpu, "  caller: image %x size %x timestamp %x + %x", Module.Base, (UINT64)Module.Size,
+               (UINT64)Module.TimeStamp, F->X[30] - Module.Base);
+          for (I = 0; (I < 16) && (Fp != 0) && ((Fp & 7) == 0); I++) {   // frame records: [fp] = caller fp, [fp+8] = lr
             UINT64  Lr = G64 (Fp + 8);
 
-            Log (Cpu, "  frame %d: lr %x (nt+%x)", (UINT64)I, Lr, Lr - mNtBase);
+            Module.Base = 0;
+            Module.Size = 0;
+            Module.TimeStamp = 0;
+            ModuleOf (Cpu, Lr, &Module);
+            Log (Cpu, "  frame %d: lr %x: image %x size %x timestamp %x + %x", (UINT64)I, Lr, Module.Base,
+                 (UINT64)Module.Size, (UINT64)Module.TimeStamp, Lr - Module.Base);
             Fp = G64 (Fp);
           }
         }
