@@ -100,6 +100,11 @@ STATIC CONST NT_KERNEL  mNtKernels[] = {
     0,
     { 0, 0, 0, 0, 0 },
     { 0, 0, 0, 0, 0 }, 0, FALSE, 0xFFFF },
+  // 26300.9457 (26H2, Windows 11 Pro from the install image): the same three
+  { 0x409CE488u, 0xDBBF40, 0xD6AC50, 0x25B8E0, 0, 0, 0, 0, 0, 0,
+    0,
+    { 0, 0, 0, 0, 0 },
+    { 0, 0, 0, 0, 0 }, 0, FALSE, 0xFFFF },
 };
 //
 // The kernel in use, as an index: a pointer here would be one of the image's relocations, and the firmware rewrites
